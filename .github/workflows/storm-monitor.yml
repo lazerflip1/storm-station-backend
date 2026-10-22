@@ -1,0 +1,36 @@
+name: Storm monitor
+
+# No `schedule:` on purpose. GitHub's cron has been unreliable, so cron-job.org
+# calls workflow_dispatch every 15 minutes (same setup as the QuakeStation backend).
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run | dry | test"
+        default: "run"
+
+concurrency:
+  group: storm-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - name: Run
+        env:
+          FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
+          TEST_DEVICE_TOKEN: ${{ secrets.TEST_DEVICE_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            dry)  node storm-monitor.js --dry ;;
+            test) node storm-monitor.js --test ;;
+            *)    node storm-monitor.js ;;
+          esac

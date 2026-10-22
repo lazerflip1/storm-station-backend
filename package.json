@@ -1,0 +1,16 @@
+{
+  "name": "stormstation-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node storm-monitor.js",
+    "dry": "node storm-monitor.js --dry",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "^7.11.0",
+    "axios": "^1.7.0",
+    "firebase-admin": "^13.0.0"
+  }
+}
