@@ -19,40 +19,68 @@ const TEST = process.argv.includes('--test');
 
 const log = (tag, msg) => console.log(`[${tag}] ${msg}`);
 const iso = (d) => d.toISOString().slice(0, 10);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_KEY)) });
 const db = getFirestore();
 db.settings({ ignoreUndefinedProperties: true });
 
-async function getJson(url, params) {
-  const { data } = await axios.get(url, { params, timeout: 25000, responseType: 'text', transformResponse: (x) => x });
-  return data && String(data).trim() ? JSON.parse(data) : null; // GDACS answers an empty body past the last page
+// Network errors / 5xx from GDACS: worth retrying, and not worth failing the workflow over.
+const isTransient = (err) => err?.transient
+  || (err?.isAxiosError && (['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(err.code)
+    || err.response?.status >= 500));
+
+async function getJson(url, params, tries = 4) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const { data } = await axios.get(url, {
+        params,
+        timeout: 20000,
+        responseType: 'text',
+        transformResponse: (x) => x,
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/1.0)', Accept: 'application/json' },
+      });
+      return data && String(data).trim() ? JSON.parse(data) : null; // GDACS answers an empty body past the last page
+    } catch (err) {
+      if (attempt >= tries || !isTransient(err)) throw err;
+      log('retry', `${err.code ?? err.message} on ${url.split('/').slice(-2).join('/')} (attempt ${attempt}/${tries})`);
+      await sleep(2000 * attempt);
+    }
+  }
 }
 
 // ---- GDACS ---------------------------------------------------------------------
+// Returns { events, complete }. complete=false means at least one level failed, so the
+// list may be missing storms and must not be used to delete anything.
 async function fetchEvents() {
   const seen = new Map();
+  let complete = true;
   const from = iso(new Date(Date.now() - WINDOW_DAYS * 864e5));
   const to = iso(new Date());
   for (const level of LEVELS) {
-    for (let page = 1; ; page++) {
-      const data = await getJson(`${BASE}/events/geteventlist/SEARCH`, {
-        eventlist: 'TC', alertlevel: level, fromdate: from, todate: to, pageSize: PAGE_SIZE, pageNumber: page,
-      });
-      const feats = data?.features ?? [];
-      for (const f of feats) {
-        const p = f.properties;
-        const id = Number(p.eventid);
-        if (seen.has(id)) continue;
-        seen.set(id, {
-          id, name: p.eventname, level: p.alertlevel, from: p.fromdate, to: p.todate,
-          source: p.source ?? null, country: p.country ?? null,
+    try {
+      for (let page = 1; ; page++) {
+        const data = await getJson(`${BASE}/events/geteventlist/SEARCH`, {
+          eventlist: 'TC', alertlevel: level, fromdate: from, todate: to, pageSize: PAGE_SIZE, pageNumber: page,
         });
+        const feats = data?.features ?? [];
+        for (const f of feats) {
+          const p = f.properties;
+          const id = Number(p.eventid);
+          if (seen.has(id)) continue;
+          seen.set(id, {
+            id, name: p.eventname, level: p.alertlevel, from: p.fromdate, to: p.todate,
+            source: p.source ?? null, country: p.country ?? null,
+          });
+        }
+        if (feats.length < PAGE_SIZE) break;
       }
-      if (feats.length < PAGE_SIZE) break;
+    } catch (err) {
+      complete = false;
+      log('ERR', `level ${level}: ${err.message}`);
     }
   }
-  return [...seen.values()];
+  return { events: [...seen.values()], complete };
 }
 
 async function fetchTimelineItems(eventId) {
@@ -64,9 +92,11 @@ async function fetchTimelineItems(eventId) {
 
 // ---- storms -> Firestore ---------------------------------------------------------
 async function refreshStorms() {
-  const events = await fetchEvents();
-  log('gdacs', `${events.length} event(s) in the last ${WINDOW_DAYS} days`);
-  if (!events.length) throw new Error('GDACS returned no events; keeping existing data');
+  const { events, complete } = await fetchEvents();
+  log('gdacs', `${events.length} event(s) in the last ${WINDOW_DAYS} days${complete ? '' : ' (INCOMPLETE fetch)'}`);
+  if (!events.length) {
+    throw Object.assign(new Error('GDACS returned no events; keeping existing data'), { transient: !complete });
+  }
 
   const existing = new Map((await db.collection('storms').get()).docs.map((d) => [d.id, d.data()]));
   const storms = [];
@@ -90,15 +120,19 @@ async function refreshStorms() {
     }
   }
   if (!DRY) {
-    const ids = new Set(events.map((e) => String(e.id)));
-    for (const id of existing.keys()) if (!ids.has(id)) await db.collection('storms').doc(id).delete();
-    await db.collection('meta').doc('monitor').set({ lastRun: Date.now(), events: events.length });
+    // Only delete stored storms when every level was fetched, otherwise a failed
+    // query would wipe storms that are still active.
+    if (complete) {
+      const ids = new Set(events.map((e) => String(e.id)));
+      for (const id of existing.keys()) if (!ids.has(id)) await db.collection('storms').doc(id).delete();
+    }
+    await db.collection('meta').doc('monitor').set({ lastRun: Date.now(), events: events.length, complete });
   }
-  return storms;
+  return { storms, complete };
 }
 
 // ---- alerts -----------------------------------------------------------------------
-async function notifyUsers(storms) {
+async function notifyUsers(storms, complete) {
   const active = storms.filter((s) => s.status === 'active');
   log('notify', `${active.length} active storm(s): ${active.map((s) => s.name).join(', ') || '-'}`);
   if (!active.length) return;
@@ -144,7 +178,11 @@ async function notifyUsers(storms) {
       }
     }
     if (dead || DRY) continue;
-    for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k]; // prune
+    // Prune only after a complete fetch: with a partial list, entries of storms we just
+    // failed to fetch would be dropped and the user re-notified on the next good run.
+    if (complete) {
+      for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
+    }
     await nref.set({ entries, updatedAt: Date.now() });
   }
 }
@@ -159,11 +197,14 @@ try {
     });
     log('test', 'sent');
   } else {
-    const storms = await refreshStorms();
-    await notifyUsers(storms);
+    const { storms, complete } = await refreshStorms();
+    await notifyUsers(storms, complete);
     log('done', DRY ? 'dry run, nothing written or sent' : 'ok');
   }
 } catch (err) {
-  console.error('[FATAL]', err);
-  process.exit(1);
+  // GDACS being slow/down is not a bug in this repo: the next run (15 min) will retry,
+  // so exit 0 and avoid a failure email every time.
+  const transient = isTransient(err);
+  console.error(transient ? '[WARN] GDACS unreachable, will retry next run:' : '[FATAL]', err.message);
+  process.exit(transient ? 0 : 1);
 }
