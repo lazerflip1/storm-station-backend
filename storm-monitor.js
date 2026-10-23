@@ -7,7 +7,7 @@ import { initializeApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import {
-  buildStorm, normalizeTimeline, parseGdacsTime, decideNotifications, formatMessage,
+  buildStorm, normalizeTimeline, parseGdacsTime, decideNotifications, formatMessage, STATUS_GRACE_HOURS,
 } from './lib/logic.js';
 
 const BASE = 'https://www.gdacs.org/gdacsapi/api';
@@ -71,6 +71,9 @@ async function fetchEvents() {
           seen.set(id, {
             id, name: p.eventname, level: p.alertlevel, from: p.fromdate, to: p.todate,
             source: p.source ?? null, country: p.country ?? null,
+            // GDACS flag: lags (stays true for days after a storm is over), so it is only
+            // used as a grace period on top of advisory age, never on its own.
+            current: String(p.iscurrent).toLowerCase() === 'true',
           });
         }
         if (feats.length < PAGE_SIZE) break;
@@ -103,17 +106,23 @@ async function refreshStorms() {
   for (const ev of events) {
     const old = existing.get(String(ev.id));
     const evEnd = parseGdacsTime(ev.to);
-    // Ended storms with no newer advisory don't need another timeline request.
-    if (old && old.status === 'ended' && Number.isFinite(evEnd) && evEnd <= old.lastAdvisory) {
+    // Ended storms with no newer advisory don't need another timeline request, unless GDACS
+    // still flags them current and they are recent: a storm wrongly stored as ended must be
+    // re-evaluated, otherwise it stays stuck as ended even after the status rule is fixed.
+    const settled = old && old.status === 'ended' && Number.isFinite(evEnd) && evEnd <= old.lastAdvisory
+      && (!ev.current || (Date.now() - old.lastAdvisory) / 3.6e6 > STATUS_GRACE_HOURS);
+    if (settled) {
       storms.push(old);
       continue;
     }
     try {
-      const storm = buildStorm(ev, normalizeTimeline(await fetchTimelineItems(ev.id)), Date.now());
+      const nowMs = Date.now();
+      const storm = buildStorm(ev, normalizeTimeline(await fetchTimelineItems(ev.id)), nowMs);
       if (!storm) { log('storm', `${ev.name}: no observed points, skipped`); continue; }
       storms.push(storm);
       if (!DRY) await db.collection('storms').doc(String(ev.id)).set(storm);
-      log('storm', `${storm.name} ${storm.status} ${storm.current.kt}kt (${storm.forecast.length} forecast pts)`);
+      const ageH = ((nowMs - storm.lastAdvisory) / 3.6e6).toFixed(1);
+      log('storm', `${storm.name} ${storm.status} ${storm.current.kt}kt (${storm.forecast.length} forecast pts) lastAdvisory=${new Date(storm.lastAdvisory).toISOString()} age=${ageH}h iscurrent=${ev.current}`);
     } catch (err) {
       log('ERR', `${ev.name}: ${err.message}`);
       if (old) storms.push(old); // keep the last good copy
