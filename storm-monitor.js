@@ -1,152 +1,158 @@
-// storm-monitor.js — GDACS tropical cyclones -> Firestore `storms` + FCM alerts for `users` rules.
+// storm-monitor.js — Xweather /tropicalcyclones -> Firestore `storms` + FCM alerts for `users` rules.
+// Single data source: the Xweather Weather API (NHC + CPHC + JTWC, global).
 // Run:  node storm-monitor.js          (real run)
 //       node storm-monitor.js --dry    (fetch + log what would be sent, write/send nothing)
 //       node storm-monitor.js --test   (send one test push to TEST_DEVICE_TOKEN)
+//
+// Env: FIREBASE_KEY, XWEATHER_CLIENT_ID, XWEATHER_CLIENT_SECRET, (TEST_DEVICE_TOKEN, STALE_HOURS optional)
 import axios from 'axios';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
-import {
-  buildStorm, normalizeTimeline, parseGdacsTime, decideNotifications, formatMessage, STATUS_GRACE_HOURS,
-} from './lib/logic.js';
+import { decideNotifications, formatMessage } from './lib/logic.js';
+import { buildStormFromXweather, deriveStatus } from './lib/xweather.js';
 
-const BASE = 'https://www.gdacs.org/gdacsapi/api';
-const LEVELS = ['Green', 'Orange', 'Red']; // queried one at a time: the combined filter is unreliable
-const WINDOW_DAYS = 30;
-const PAGE_SIZE = 100;
+const H = 3.6e6;
+const API = 'https://data.api.xweather.com/tropicalcyclones';
+const PAGE = 50; // the endpoint returns at most 50 per query
+const STALE_HOURS = Number(process.env.STALE_HOURS) || 24; // Xweather refreshes every ~6 h
+const MISS_LIMIT = 2; // runs in a row a stored active storm may be absent from the API before it is ended
+const RETENTION_DAYS = 14; // ended storms stay in Firestore this long
+const USERS_COLLECTION = 'users'; // doc id = FCM token, field `rules`
 const DRY = process.env.DRY_RUN === '1' || process.argv.includes('--dry');
 const TEST = process.argv.includes('--test');
 
 const log = (tag, msg) => console.log(`[${tag}] ${msg}`);
-const iso = (d) => d.toISOString().slice(0, 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_KEY)) });
 const db = getFirestore();
 db.settings({ ignoreUndefinedProperties: true });
 
-// Network errors / 5xx from GDACS: worth retrying, and not worth failing the workflow over.
+// Network errors / 5xx / rate limit: worth retrying, and not worth failing the workflow over.
 const isTransient = (err) => err?.transient
   || (err?.isAxiosError && (['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(err.code)
     || err.response?.status >= 500));
 
-async function getJson(url, params, tries = 4) {
+// ---- Xweather -------------------------------------------------------------------------
+// One page of /tropicalcyclones. Never log the URL or params: they carry the client secret.
+async function getPage(skip, tries = 3) {
+  const params = {
+    client_id: process.env.XWEATHER_CLIENT_ID,
+    client_secret: process.env.XWEATHER_CLIENT_SECRET,
+    limit: PAGE,
+    skip,
+  };
   for (let attempt = 1; ; attempt++) {
     try {
-      const { data } = await axios.get(url, {
+      const res = await axios.get(API, {
         params,
-        timeout: 20000,
-        responseType: 'text',
-        transformResponse: (x) => x,
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/1.0)', Accept: 'application/json' },
+        timeout: 25000,
+        validateStatus: (s) => s < 500,
+        headers: { 'User-Agent': 'StormStation/3.0' },
       });
-      return data && String(data).trim() ? JSON.parse(data) : null; // GDACS answers an empty body past the last page
+      const body = res.data;
+      if (body?.success === true) return Array.isArray(body.response) ? body.response : [];
+      if (body?.error?.code === 'warn_no_data') return []; // no active cyclones anywhere: normal
+      const err = new Error(`Xweather HTTP ${res.status}: ${body?.error?.code ?? 'error'} — ${body?.error?.description ?? 'no description'}`);
+      if (res.status === 429) err.transient = true;
+      throw err;
     } catch (err) {
       if (attempt >= tries || !isTransient(err)) throw err;
-      log('retry', `${err.code ?? err.message} on ${url.split('/').slice(-2).join('/')} (attempt ${attempt}/${tries})`);
-      await sleep(2000 * attempt);
+      log('retry', `${err.code ?? err.message} (attempt ${attempt}/${tries})`);
+      await sleep(1500 * attempt);
     }
   }
 }
 
-// ---- GDACS ---------------------------------------------------------------------
-// Returns { events, complete }. complete=false means at least one level failed, so the
-// list may be missing storms and must not be used to delete anything.
-async function fetchEvents() {
-  const seen = new Map();
-  let complete = true;
-  const from = iso(new Date(Date.now() - WINDOW_DAYS * 864e5));
-  const to = iso(new Date());
-  for (const level of LEVELS) {
-    try {
-      for (let page = 1; ; page++) {
-        const data = await getJson(`${BASE}/events/geteventlist/SEARCH`, {
-          eventlist: 'TC', alertlevel: level, fromdate: from, todate: to, pageSize: PAGE_SIZE, pageNumber: page,
-        });
-        const feats = data?.features ?? [];
-        for (const f of feats) {
-          const p = f.properties;
-          const id = Number(p.eventid);
-          if (seen.has(id)) continue;
-          seen.set(id, {
-            id, name: p.eventname, level: p.alertlevel, from: p.fromdate, to: p.todate,
-            source: p.source ?? null, country: p.country ?? null,
-            // GDACS flag: lags (stays true for days after a storm is over), so it is only
-            // used as a grace period on top of advisory age, never on its own.
-            current: String(p.iscurrent).toLowerCase() === 'true',
-          });
-        }
-        if (feats.length < PAGE_SIZE) break;
-      }
-    } catch (err) {
-      complete = false;
-      log('ERR', `level ${level}: ${err.message}`);
-    }
+async function fetchActive() {
+  if (!process.env.XWEATHER_CLIENT_ID || !process.env.XWEATHER_CLIENT_SECRET) {
+    throw new Error('XWEATHER_CLIENT_ID / XWEATHER_CLIENT_SECRET are not set');
   }
-  return { events: [...seen.values()], complete };
+  const all = [];
+  for (let skip = 0; skip < 10 * PAGE; skip += PAGE) {
+    const page = await getPage(skip);
+    all.push(...page);
+    if (page.length < PAGE) break;
+  }
+  return all;
 }
 
-async function fetchTimelineItems(eventId) {
-  const detail = await getJson(`${BASE}/events/geteventdata`, { eventtype: 'TC', eventid: eventId });
-  const url = (detail?.properties?.impacts ?? []).map((i) => i?.resource?.timeline).find(Boolean);
-  if (!url) throw new Error('no timeline url');
-  return (await getJson(url))?.channel?.item ?? [];
-}
+const storedChanged = (old, s) => !old || !old.forecastTrack || old.lastAdvisory !== s.lastAdvisory
+  || old.advisoryNumber !== s.advisoryNumber || old.status !== s.status || old.source !== s.source
+  || old.errorCone == null !== (s.errorCone == null);
 
-// ---- storms -> Firestore ---------------------------------------------------------
 async function refreshStorms() {
-  const { events, complete } = await fetchEvents();
-  log('gdacs', `${events.length} event(s) in the last ${WINDOW_DAYS} days${complete ? '' : ' (INCOMPLETE fetch)'}`);
-  if (!events.length) {
-    throw Object.assign(new Error('GDACS returned no events; keeping existing data'), { transient: !complete });
+  const nowMs = Date.now();
+  const raw = await fetchActive(); // throws on any failure: existing data stays untouched
+
+  const fetched = new Map();
+  for (const r of raw) {
+    const s = buildStormFromXweather(r, nowMs, STALE_HOURS);
+    if (!s) { log('storm', `${r?.id ?? '?'}: no usable position, skipped`); continue; }
+    fetched.set(s.id, s);
   }
+  log('fetch', `${raw.length} cyclone(s) from Xweather`);
 
   const existing = new Map((await db.collection('storms').get()).docs.map((d) => [d.id, d.data()]));
-  const storms = [];
-  for (const ev of events) {
-    const old = existing.get(String(ev.id));
-    const evEnd = parseGdacsTime(ev.to);
-    // Ended storms with no newer advisory don't need another timeline request, unless GDACS
-    // still flags them current and they are recent: a storm wrongly stored as ended must be
-    // re-evaluated, otherwise it stays stuck as ended even after the status rule is fixed.
-    const settled = old && old.status === 'ended' && Number.isFinite(evEnd) && evEnd <= old.lastAdvisory
-      && (!ev.current || (Date.now() - old.lastAdvisory) / 3.6e6 > STATUS_GRACE_HOURS);
-    if (settled) {
-      storms.push(old);
+  const storms = new Map();
+
+  for (const [id, s] of fetched) {
+    storms.set(id, s);
+    if (!DRY && storedChanged(existing.get(id), s)) await db.collection('storms').doc(id).set(s);
+    const ageH = ((nowMs - s.lastAdvisory) / H).toFixed(1);
+    log('storm', `${s.name} [${s.id} / ${s.xweatherId}] ${s.status} ${s.current.type ?? '-'} ${s.current.kt ?? '?'}kt `
+      + `(${s.forecast.length} fc pts${s.forecastSource ? ` ${s.forecastSource}` : ''}${s.errorCone ? ', cone' : ''}) age=${ageH}h`);
+  }
+
+  // Stored storms Xweather did not return this run. The call succeeded and was paged to the end, so a
+  // missing active storm has really left the active list; MISS_LIMIT runs in a row guards against a glitch.
+  for (const [id, old] of existing) {
+    if (storms.has(id)) continue;
+    const ageH = (nowMs - old.lastAdvisory) / H;
+    if (!old.basin || !Number.isFinite(ageH) || ageH > RETENTION_DAYS * 24) {
+      // legacy GDACS docs (no `basin` field) are purged here too
+      if (!DRY) await db.collection('storms').doc(id).delete();
+      log('storm', `${id}: removed (${old.basin ? 'past retention' : 'legacy GDACS doc'})`);
       continue;
     }
-    try {
-      const nowMs = Date.now();
-      const storm = buildStorm(ev, normalizeTimeline(await fetchTimelineItems(ev.id)), nowMs);
-      if (!storm) { log('storm', `${ev.name}: no observed points, skipped`); continue; }
-      storms.push(storm);
-      if (!DRY) await db.collection('storms').doc(String(ev.id)).set(storm);
-      const ageH = ((nowMs - storm.lastAdvisory) / 3.6e6).toFixed(1);
-      log('storm', `${storm.name} ${storm.status} ${storm.current.kt}kt (${storm.forecast.length} forecast pts) lastAdvisory=${new Date(storm.lastAdvisory).toISOString()} age=${ageH}h iscurrent=${ev.current}`);
-    } catch (err) {
-      log('ERR', `${ev.name}: ${err.message}`);
-      if (old) storms.push(old); // keep the last good copy
+    if (old.status === 'active') {
+      const missed = (old.missed ?? 0) + 1;
+      if (missed >= MISS_LIMIT || deriveStatus(old.lastAdvisory, nowMs, STALE_HOURS) === 'ended') {
+        const { missed: _m, ...rest } = old;
+        const ended = {
+          ...rest, status: 'ended', endedAt: nowMs, forecast: [], forecastTrack: [],
+          forecastPeakKt: null, errorCone: null, breakPointAlerts: null, updatedAt: nowMs,
+        };
+        if (!DRY) await db.collection('storms').doc(id).set(ended);
+        storms.set(id, ended);
+        log('storm', `${old.name} [${id}] marked ended (no longer in Xweather's active list)`);
+      } else {
+        const held = { ...old, missed };
+        if (!DRY) await db.collection('storms').doc(id).set(held);
+        storms.set(id, held);
+        log('storm', `${old.name} [${id}] missing from Xweather (${missed}/${MISS_LIMIT}), keeping it for now`);
+      }
+      continue;
     }
+    storms.set(id, old);
   }
+
   if (!DRY) {
-    // Only delete stored storms when every level was fetched, otherwise a failed
-    // query would wipe storms that are still active.
-    if (complete) {
-      const ids = new Set(events.map((e) => String(e.id)));
-      for (const id of existing.keys()) if (!ids.has(id)) await db.collection('storms').doc(id).delete();
-    }
-    await db.collection('meta').doc('monitor').set({ lastRun: Date.now(), events: events.length, complete });
+    await db.collection('meta').doc('monitor').set({
+      lastRun: nowMs, source: 'xweather', candidates: fetched.size, storms: storms.size,
+    });
   }
-  return { storms, complete };
+  return [...storms.values()];
 }
 
 // ---- alerts -----------------------------------------------------------------------
-async function notifyUsers(storms, complete) {
+async function notifyUsers(storms) {
   const active = storms.filter((s) => s.status === 'active');
-  log('notify', `${active.length} active storm(s): ${active.map((s) => s.name).join(', ') || '-'}`);
+  log('notify', `${active.length} active system(s): ${active.map((s) => s.name).join(', ') || '-'}`);
   if (!active.length) return;
   const stormIds = new Set(storms.map((s) => String(s.id)));
-  const users = await db.collection('users').get();
+  const users = await db.collection(USERS_COLLECTION).get();
   log('notify', `${users.size} user(s) loaded`);
 
   for (const doc of users.docs) {
@@ -187,11 +193,9 @@ async function notifyUsers(storms, complete) {
       }
     }
     if (dead || DRY) continue;
-    // Prune only after a complete fetch: with a partial list, entries of storms we just
-    // failed to fetch would be dropped and the user re-notified on the next good run.
-    if (complete) {
-      for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
-    }
+    // `storms` always contains every stored storm (refreshed or kept), so a partial fetch
+    // can't drop entries of storms that are still around; only deleted storms are pruned.
+    for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
     await nref.set({ entries, updatedAt: Date.now() });
   }
 }
@@ -206,14 +210,14 @@ try {
     });
     log('test', 'sent');
   } else {
-    const { storms, complete } = await refreshStorms();
-    await notifyUsers(storms, complete);
+    const storms = await refreshStorms();
+    await notifyUsers(storms);
     log('done', DRY ? 'dry run, nothing written or sent' : 'ok');
   }
 } catch (err) {
-  // GDACS being slow/down is not a bug in this repo: the next run (15 min) will retry,
+  // Xweather being slow/down is not a bug in this repo: the next run (15 min) will retry,
   // so exit 0 and avoid a failure email every time.
   const transient = isTransient(err);
-  console.error(transient ? '[WARN] GDACS unreachable, will retry next run:' : '[FATAL]', err.message);
+  console.error(transient ? '[WARN] Xweather unreachable, will retry next run:' : '[FATAL]', err.message);
   process.exit(transient ? 0 : 1);
 }

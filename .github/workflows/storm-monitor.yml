@@ -27,6 +27,8 @@ jobs:
         env:
           FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
           TEST_DEVICE_TOKEN: ${{ secrets.TEST_DEVICE_TOKEN }}
+          XWEATHER_CLIENT_ID: ${{ secrets.XWEATHER_CLIENT_ID }}
+          XWEATHER_CLIENT_SECRET: ${{ secrets.XWEATHER_CLIENT_SECRET }}
           MODE: ${{ inputs.mode }}
         run: |
           case "$MODE" in
