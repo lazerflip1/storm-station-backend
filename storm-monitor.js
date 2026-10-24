@@ -3,6 +3,7 @@
 // Run:  node storm-monitor.js          (real run)
 //       node storm-monitor.js --dry    (fetch + log what would be sent, write/send nothing)
 //       node storm-monitor.js --test   (send one test push to TEST_DEVICE_TOKEN)
+//       node storm-monitor.js --backfill [--dry]   (one-off: load storms that ended in the last BACKFILL_DAYS days, default 10)
 //
 // Env: FIREBASE_KEY, XWEATHER_CLIENT_ID, XWEATHER_CLIENT_SECRET, (TEST_DEVICE_TOKEN, STALE_HOURS optional)
 import axios from 'axios';
@@ -21,6 +22,8 @@ const RETENTION_DAYS = 14; // ended storms stay in Firestore this long
 const USERS_COLLECTION = 'users'; // doc id = FCM token, field `rules`
 const DRY = process.env.DRY_RUN === '1' || process.argv.includes('--dry');
 const TEST = process.argv.includes('--test');
+const BACKFILL = process.argv.includes('--backfill');
+const BACKFILL_DAYS = Number(process.env.BACKFILL_DAYS) || 10;
 
 const log = (tag, msg) => console.log(`[${tag}] ${msg}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36,8 +39,9 @@ const isTransient = (err) => err?.transient
 
 // ---- Xweather -------------------------------------------------------------------------
 // One page of /tropicalcyclones. Never log the URL or params: they carry the client secret.
-async function getPage(skip, tries = 3) {
+async function getPage(skip, { path = '', ...extra } = {}, tries = 3) {
   const params = {
+    ...extra,
     client_id: process.env.XWEATHER_CLIENT_ID,
     client_secret: process.env.XWEATHER_CLIENT_SECRET,
     limit: PAGE,
@@ -45,7 +49,7 @@ async function getPage(skip, tries = 3) {
   };
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await axios.get(API, {
+      const res = await axios.get(`${API}${path}`, {
         params,
         timeout: 25000,
         validateStatus: (s) => s < 500,
@@ -65,18 +69,20 @@ async function getPage(skip, tries = 3) {
   }
 }
 
-async function fetchActive() {
+async function fetchAll(opts = {}) {
   if (!process.env.XWEATHER_CLIENT_ID || !process.env.XWEATHER_CLIENT_SECRET) {
     throw new Error('XWEATHER_CLIENT_ID / XWEATHER_CLIENT_SECRET are not set');
   }
   const all = [];
   for (let skip = 0; skip < 10 * PAGE; skip += PAGE) {
-    const page = await getPage(skip);
+    const page = await getPage(skip, opts);
     all.push(...page);
     if (page.length < PAGE) break;
   }
   return all;
 }
+
+const fetchActive = () => fetchAll();
 
 const storedChanged = (old, s) => !old || !old.forecastTrack || old.lastAdvisory !== s.lastAdvisory
   || old.advisoryNumber !== s.advisoryNumber || old.status !== s.status || old.source !== s.source
@@ -200,6 +206,46 @@ async function notifyUsers(storms) {
   }
 }
 
+// ---- one-off backfill ---------------------------------------------------------------
+// Xweather's live endpoint only lists active storms, so storms that ended before the first run
+// are not in Firestore. This loads them from /tropicalcyclones/archive as `ended` docs.
+// Existing docs are never overwritten, and storms that are still active are left to the normal run.
+async function backfillEnded() {
+  const nowMs = Date.now();
+  const cutoff = nowMs - BACKFILL_DAYS * 24 * H;
+
+  let raw;
+  try {
+    raw = await fetchAll({ path: '/archive/search', from: `-${BACKFILL_DAYS}days`, to: 'now' });
+    log('backfill', `${raw.length} storm(s) from archive (time range query)`);
+  } catch (err) {
+    if (isTransient(err)) throw err;
+    // the archive's `search` action may insist on a query: fall back to whole seasons, filtered below
+    log('backfill', `time range query failed (${err.message}); trying season queries`);
+    raw = [];
+    const y = new Date(nowMs).getUTCFullYear();
+    for (const year of new Set([y, new Date(cutoff).getUTCFullYear()])) {
+      raw.push(...await fetchAll({ path: '/archive/search', query: `year:${year}` }));
+    }
+    log('backfill', `${raw.length} storm(s) from archive (season queries)`);
+  }
+
+  const existing = new Set((await db.collection('storms').get()).docs.map((d) => d.id));
+  let added = 0;
+  for (const r of raw) {
+    if (r?.profile?.isActive) continue; // live run's job
+    const s = buildStormFromXweather(r, nowMs, STALE_HOURS);
+    if (!s || s.status !== 'ended') continue;
+    if (s.lastAdvisory < cutoff) continue; // older than the window
+    if (existing.has(s.id)) { log('backfill', `${s.name} [${s.id}] already stored, skipped`); continue; }
+    if (!DRY) await db.collection('storms').doc(s.id).set(s);
+    added++;
+    const daysAgo = ((nowMs - s.lastAdvisory) / (24 * H)).toFixed(1);
+    log('backfill', `${DRY ? 'DRY would add' : 'added'} ${s.name} [${s.id} / ${s.xweatherId}] ended ${daysAgo} d ago, peak ${s.peakKt ?? '?'}kt, ${s.observed.length} track pts`);
+  }
+  log('backfill', `${added} ended storm(s) ${DRY ? 'found' : 'written'} for the last ${BACKFILL_DAYS} days`);
+}
+
 // ---- main ---------------------------------------------------------------------------
 try {
   if (TEST) {
@@ -209,6 +255,9 @@ try {
       data: { kind: 'test' },
     });
     log('test', 'sent');
+  } else if (BACKFILL) {
+    await backfillEnded();
+    log('done', DRY ? 'dry run, nothing written' : 'ok');
   } else {
     const storms = await refreshStorms();
     await notifyUsers(storms);

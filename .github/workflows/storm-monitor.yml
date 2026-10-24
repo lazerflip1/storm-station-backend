@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run | dry | test"
+        description: "run | dry | test | backfill-dry | backfill"
         default: "run"
 
 concurrency:
@@ -34,5 +34,7 @@ jobs:
           case "$MODE" in
             dry) node storm-monitor.js --dry ;;
             test) node storm-monitor.js --test ;;
+            backfill-dry) node storm-monitor.js --backfill --dry ;;
+            backfill) node storm-monitor.js --backfill ;;
             *) node storm-monitor.js ;;
           esac
