@@ -24,6 +24,7 @@ const STALE_HOURS = Number(process.env.STALE_HOURS) || 12; // no new fix for thi
 const LISTING_MAX_AGE_H = 72; // only fetch a-decks touched in the last 3 days
 const RETENTION_DAYS = 14; // ended storms stay in Firestore this long
 const CONCURRENCY = 6;
+const PROBE_BYTES = 128 * 1024; // cheap first look at a file we have no active copy of
 const USERS_COLLECTION = 'users'; // doc id = FCM token, field `rules`
 const DRY = process.env.DRY_RUN === '1' || process.argv.includes('--dry');
 const TEST = process.argv.includes('--test');
@@ -47,7 +48,7 @@ const SOURCES = [
     basins: ['wp', 'io', 'sh'],
     listing: UCAR_DIR,
     template: `${UCAR_DIR}a{basin}{nn}{year}.dat`,
-    tail: 256 * 1024,
+    tail: 2 * 1024 * 1024, // ~3-4 forecast cycles (one cycle is roughly 0.5 MB)
     sizeCheck: true,
     ignoreListingAge: true,
   },
@@ -221,34 +222,51 @@ async function loadCandidate(c, nowMs, old) {
   let lastError = null;
   for (const { source, url, tail, sizeCheck } of c.urls) {
     try {
-      let buf;
+      let text;
       let total = null;
       let startedAt = old?.startedAt ?? null;
+      let storm = null;
       if (tail) {
         const size = sizeCheck ? await headSize(url) : null;
         if (old && size != null && old.sourceName === source && old.sourceSize === size) return { unchanged: true };
-        const r = await getRange(url, `bytes=-${tail}`);
-        if (!r) continue; // 404: try the next source
-        total = r.total;
-        buf = r.buf;
-        let text = decodeAdeck(buf);
-        if (r.partial) text = text.slice(text.indexOf('\n') + 1); // first line is cut off
-        if (startedAt == null && r.partial) {
-          const head = await getRange(url, 'bytes=0-4095');
-          startedAt = parseAdeck(head ? decodeAdeck(head.buf) : '')[0]?.dtg ?? null;
+        const grab = async (bytes) => {
+          const r = await getRange(url, `bytes=-${bytes}`);
+          if (!r) return null;
+          total = r.total;
+          let t = decodeAdeck(r.buf);
+          if (r.partial) {
+            t = t.slice(t.indexOf('\n') + 1); // first line is cut off
+            if (startedAt == null) { // start time = first line of the file
+              const head = await getRange(url, 'bytes=0-4095');
+              startedAt = parseAdeck(head ? decodeAdeck(head.buf) : '')[0]?.dtg ?? null;
+            }
+          }
+          return t;
+        };
+        const build = (t) => buildStormFromAdeck(parseAdeck(t), { basin: c.basin, nn: c.nn, year: c.year, source, startedAt }, nowMs, STALE_HOURS);
+        // A system we don't hold as active gets a small first look: if it is long over, that is all
+        // we download. Only live systems get the big tail with the full forecast cycles.
+        text = null;
+        if (!old || old.status !== 'active') {
+          text = await grab(PROBE_BYTES);
+          if (text == null) continue; // 404: try the next source
+          storm = build(text);
         }
-        buf = text;
+        if (!storm || storm.status === 'active') {
+          text = await grab(tail);
+          if (text == null) continue;
+          storm = build(text);
+        }
       } else {
         const b = await getBuffer(url);
         if (!b) continue;
-        buf = decodeAdeck(b);
+        text = decodeAdeck(b);
+        storm = buildStormFromAdeck(parseAdeck(text), { basin: c.basin, nn: c.nn, year: c.year, source }, nowMs, STALE_HOURS);
       }
-      const entries = parseAdeck(buf);
-      const storm = buildStormFromAdeck(entries, { basin: c.basin, nn: c.nn, year: c.year, source, startedAt }, nowMs, STALE_HOURS);
       if (!storm) { log('storm', `${c.id}: no usable position in ${url}, skipped`); return { missing: true }; }
       storm.sourceName = source;
       storm.sourceSize = total;
-      return { storm, techs: techSummary(entries) };
+      return { storm, techs: techSummary(parseAdeck(text)) };
     } catch (err) {
       lastError = err;
       log('ERR', `${c.id} (${source}): ${err.message}`);
