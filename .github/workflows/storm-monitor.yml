@@ -28,6 +28,8 @@ jobs:
           FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
           TEST_DEVICE_TOKEN: ${{ secrets.TEST_DEVICE_TOKEN }}
           MODE: ${{ inputs.mode }}
+          # optional: JSON array of extra a-deck sources for wp / io / sh (see header of storm-monitor.js)
+          GLOBAL_ADECK_SOURCES: ${{ vars.GLOBAL_ADECK_SOURCES }}
         run: |
           case "$MODE" in
             dry) node storm-monitor.js --dry ;;

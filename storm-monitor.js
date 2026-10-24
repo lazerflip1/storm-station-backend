@@ -1,152 +1,332 @@
-// storm-monitor.js — GDACS tropical cyclones -> Firestore `storms` + FCM alerts for `users` rules.
+// storm-monitor.js — ATCF a-decks -> Firestore `storms` + FCM alerts for `users` rules.
+// Sources: NHC aid_public (al, ep, cp) and the UCAR/RAL open a-deck mirror (wp, io, sh = JTWC systems).
 // Run:  node storm-monitor.js          (real run)
 //       node storm-monitor.js --dry    (fetch + log what would be sent, write/send nothing)
 //       node storm-monitor.js --test   (send one test push to TEST_DEVICE_TOKEN)
+//
+// Optional env GLOBAL_ADECK_SOURCES (JSON array) adds extra a-deck sources, e.g. for wp / io / sh:
+//   [{"name":"mirror","basins":["wp","io","sh"],"listing":"https://host/adecks/",
+//     "template":"https://host/adecks/a{basin}{nn}{year}.dat.gz"}]
+// `listing` is optional (an Apache-style index page); without it every number is probed.
 import axios from 'axios';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
+import { decideNotifications, formatMessage } from './lib/logic.js';
 import {
-  buildStorm, normalizeTimeline, parseGdacsTime, decideNotifications, formatMessage, STATUS_GRACE_HOURS,
-} from './lib/logic.js';
+  BASINS, parseListing, parseAdeck, decodeAdeck, buildStormFromAdeck, deriveStatus,
+} from './lib/atcf.js';
 
-const BASE = 'https://www.gdacs.org/gdacsapi/api';
-const LEVELS = ['Green', 'Orange', 'Red']; // queried one at a time: the combined filter is unreliable
-const WINDOW_DAYS = 30;
-const PAGE_SIZE = 100;
+const H = 3.6e6;
+const NHC_DIR = 'https://ftp.nhc.noaa.gov/atcf/aid_public/';
+const UCAR_DIR = 'https://hurricanes.ral.ucar.edu/repository/data/adecks_open/';
+const STALE_HOURS = Number(process.env.STALE_HOURS) || 12; // no new fix for this long => ended
+const LISTING_MAX_AGE_H = 72; // only fetch a-decks touched in the last 3 days
+const RETENTION_DAYS = 14; // ended storms stay in Firestore this long
+const CONCURRENCY = 6;
+const USERS_COLLECTION = 'users'; // doc id = FCM token, field `rules`
 const DRY = process.env.DRY_RUN === '1' || process.argv.includes('--dry');
 const TEST = process.argv.includes('--test');
 
+// Highest number worth probing per basin when a source has no directory listing (plus invests 90-99).
+const PROBE_MAX = { al: 25, ep: 25, cp: 6, wp: 40, io: 10, sh: 30 };
+
+const SOURCES = [
+  {
+    name: 'nhc',
+    basins: BASINS, // the listing reveals whatever basins NHC actually mirrors
+    probeBasins: ['al', 'ep', 'cp'], // listing outage fallback: probe only the basins NHC owns
+    listing: NHC_DIR,
+    template: `${NHC_DIR}a{basin}{nn}{year}.dat.gz`,
+  },
+  {
+    // UCAR/RAL open a-decks: NHC + JTWC systems, plain text, files are huge (5-40 MB) and every
+    // file shows the same "last modified", so: HEAD for the size, and only when it changed
+    // download the last `tail` bytes (newest cycles) plus the file head (start time).
+    name: 'ucar',
+    basins: ['wp', 'io', 'sh'],
+    listing: UCAR_DIR,
+    template: `${UCAR_DIR}a{basin}{nn}{year}.dat`,
+    tail: 256 * 1024,
+    sizeCheck: true,
+    ignoreListingAge: true,
+  },
+  ...extraSources(),
+];
+
+function extraSources() {
+  if (!process.env.GLOBAL_ADECK_SOURCES) return [];
+  try {
+    const arr = JSON.parse(process.env.GLOBAL_ADECK_SOURCES);
+    return arr.filter((s) => s?.template && Array.isArray(s.basins));
+  } catch (err) {
+    console.error(`[WARN] GLOBAL_ADECK_SOURCES is not valid JSON: ${err.message}`);
+    return [];
+  }
+}
+
 const log = (tag, msg) => console.log(`[${tag}] ${msg}`);
-const iso = (d) => d.toISOString().slice(0, 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_KEY)) });
 const db = getFirestore();
 db.settings({ ignoreUndefinedProperties: true });
 
-// Network errors / 5xx from GDACS: worth retrying, and not worth failing the workflow over.
+// Network errors / 5xx: worth retrying, and not worth failing the workflow over.
 const isTransient = (err) => err?.transient
   || (err?.isAxiosError && (['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(err.code)
     || err.response?.status >= 500));
 
-async function getJson(url, params, tries = 4) {
+// Returns the body as a Buffer, or null for 404 (and other 4xx): a missing file is normal, not an error.
+async function getBuffer(url, tries = 3) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const { data } = await axios.get(url, {
-        params,
+      const res = await axios.get(url, {
         timeout: 20000,
-        responseType: 'text',
+        responseType: 'arraybuffer',
         transformResponse: (x) => x,
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/1.0)', Accept: 'application/json' },
+        validateStatus: (s) => s < 500,
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/2.0)' },
       });
-      return data && String(data).trim() ? JSON.parse(data) : null; // GDACS answers an empty body past the last page
+      if (res.status === 200) return Buffer.from(res.data);
+      if (res.status !== 404) log('http', `${res.status} ${url}`);
+      return null;
     } catch (err) {
       if (attempt >= tries || !isTransient(err)) throw err;
-      log('retry', `${err.code ?? err.message} on ${url.split('/').slice(-2).join('/')} (attempt ${attempt}/${tries})`);
-      await sleep(2000 * attempt);
+      log('retry', `${err.code ?? err.message} ${url.split('/').slice(-1)[0]} (attempt ${attempt}/${tries})`);
+      await sleep(1500 * attempt);
     }
   }
 }
 
-// ---- GDACS ---------------------------------------------------------------------
-// Returns { events, complete }. complete=false means at least one level failed, so the
-// list may be missing storms and must not be used to delete anything.
-async function fetchEvents() {
-  const seen = new Map();
-  let complete = true;
-  const from = iso(new Date(Date.now() - WINDOW_DAYS * 864e5));
-  const to = iso(new Date());
-  for (const level of LEVELS) {
+// Size of a remote file without downloading it (null if unknown).
+async function headSize(url) {
+  try {
+    const res = await axios.head(url, { timeout: 15000, validateStatus: (s) => s < 500, headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/2.0)' } });
+    const n = Number(res.headers['content-length']);
+    return res.status === 200 && Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+// Byte range of a file. Returns { buf, total, partial }; falls back to the whole file if the
+// server ignores Range. null on 404.
+async function getRange(url, range, tries = 3) {
+  for (let attempt = 1; ; attempt++) {
     try {
-      for (let page = 1; ; page++) {
-        const data = await getJson(`${BASE}/events/geteventlist/SEARCH`, {
-          eventlist: 'TC', alertlevel: level, fromdate: from, todate: to, pageSize: PAGE_SIZE, pageNumber: page,
-        });
-        const feats = data?.features ?? [];
-        for (const f of feats) {
-          const p = f.properties;
-          const id = Number(p.eventid);
-          if (seen.has(id)) continue;
-          seen.set(id, {
-            id, name: p.eventname, level: p.alertlevel, from: p.fromdate, to: p.todate,
-            source: p.source ?? null, country: p.country ?? null,
-            // GDACS flag: lags (stays true for days after a storm is over), so it is only
-            // used as a grace period on top of advisory age, never on its own.
-            current: String(p.iscurrent).toLowerCase() === 'true',
-          });
-        }
-        if (feats.length < PAGE_SIZE) break;
+      const res = await axios.get(url, {
+        timeout: 30000,
+        responseType: 'arraybuffer',
+        transformResponse: (x) => x,
+        maxContentLength: 80 * 1024 * 1024,
+        validateStatus: (s) => s < 500,
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; StormStation/2.0)', Range: range },
+      });
+      if (res.status !== 200 && res.status !== 206) {
+        if (res.status !== 404) log('http', `${res.status} ${url}`);
+        return null;
       }
+      const buf = Buffer.from(res.data);
+      const total = Number(String(res.headers['content-range'] ?? '').split('/')[1]) || buf.length;
+      return { buf, total, partial: res.status === 206 };
     } catch (err) {
-      complete = false;
-      log('ERR', `level ${level}: ${err.message}`);
+      if (attempt >= tries || !isTransient(err)) throw err;
+      log('retry', `${err.code ?? err.message} ${url.split('/').slice(-1)[0]} (attempt ${attempt}/${tries})`);
+      await sleep(1500 * attempt);
     }
   }
-  return { events: [...seen.values()], complete };
 }
 
-async function fetchTimelineItems(eventId) {
-  const detail = await getJson(`${BASE}/events/geteventdata`, { eventtype: 'TC', eventid: eventId });
-  const url = (detail?.properties?.impacts ?? []).map((i) => i?.resource?.timeline).find(Boolean);
-  if (!url) throw new Error('no timeline url');
-  return (await getJson(url))?.channel?.item ?? [];
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      out[idx] = await fn(items[idx]);
+    }
+  }));
+  return out;
+}
+
+// ---- discovery -----------------------------------------------------------------------
+// Years an ATCF id can carry right now: current year, previous year around New Year, and the
+// next year for the southern hemisphere (its season numbering rolls over in July).
+function candidateYears(basin, now) {
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const years = new Set([y]);
+  if (m <= 1) years.add(y - 1);
+  if (basin === 'sh' && m >= 6) years.add(y + 1);
+  return years;
+}
+const urlFor = (src, c) => src.template
+  .replaceAll('{basin}', c.basin).replaceAll('{nn}', c.nn)
+  .replaceAll('{year}', c.year).replaceAll('{yy}', c.year.slice(2));
+
+// -> { candidates: [{ id, basin, nn, year, urls: [{ source, url }] }], failures }
+async function discover(now) {
+  const found = new Map();
+  let failures = 0;
+  const add = (src, c) => {
+    const id = `${c.basin}${c.nn}${c.year}`;
+    const e = found.get(id) ?? { id, basin: c.basin, nn: c.nn, year: c.year, urls: [] };
+    e.urls.push({ source: src.name, url: urlFor(src, c), tail: src.tail, sizeCheck: src.sizeCheck });
+    found.set(id, e);
+  };
+
+  for (const src of SOURCES) {
+    let listed = null;
+    if (src.listing) {
+      try {
+        const buf = await getBuffer(src.listing);
+        if (buf) listed = parseListing(buf.toString('utf8'));
+        else failures++;
+      } catch (err) {
+        failures++;
+        log('ERR', `${src.name} listing: ${err.message}`);
+      }
+    }
+    if (listed) {
+      let n = 0;
+      for (const f of listed) {
+        if (!src.basins.includes(f.basin) || !candidateYears(f.basin, now).has(Number(f.year))) continue;
+        if (!src.ignoreListingAge && Number.isFinite(f.mtime) && (now.getTime() - f.mtime) / H > LISTING_MAX_AGE_H) continue;
+        add(src, f);
+        n++;
+      }
+      log('discover', `${src.name}: ${listed.length} a-deck(s) listed, ${n} recently updated`);
+      continue;
+    }
+    // no listing (or it failed): probe the file names directly; misses are silent 404s
+    let n = 0;
+    for (const basin of src.probeBasins ?? src.basins) {
+      const nums = [
+        ...Array.from({ length: PROBE_MAX[basin] ?? 30 }, (_, i) => i + 1),
+        ...Array.from({ length: 10 }, (_, i) => 90 + i),
+      ];
+      for (const year of candidateYears(basin, now)) {
+        for (const num of nums) { add(src, { basin, nn: String(num).padStart(2, '0'), year: String(year) }); n++; }
+      }
+    }
+    log('discover', `${src.name}: probing ${n} file name(s)`);
+  }
+  return { candidates: [...found.values()], failures };
 }
 
 // ---- storms -> Firestore ---------------------------------------------------------
+// Fetches one candidate. Never throws: { storm } | { unchanged } | { missing } | { error }.
+async function loadCandidate(c, nowMs, old) {
+  let lastError = null;
+  for (const { source, url, tail, sizeCheck } of c.urls) {
+    try {
+      let buf;
+      let total = null;
+      let startedAt = old?.startedAt ?? null;
+      if (tail) {
+        const size = sizeCheck ? await headSize(url) : null;
+        if (old && size != null && old.sourceName === source && old.sourceSize === size) return { unchanged: true };
+        const r = await getRange(url, `bytes=-${tail}`);
+        if (!r) continue; // 404: try the next source
+        total = r.total;
+        buf = r.buf;
+        let text = decodeAdeck(buf);
+        if (r.partial) text = text.slice(text.indexOf('\n') + 1); // first line is cut off
+        if (startedAt == null && r.partial) {
+          const head = await getRange(url, 'bytes=0-4095');
+          startedAt = parseAdeck(head ? decodeAdeck(head.buf) : '')[0]?.dtg ?? null;
+        }
+        buf = text;
+      } else {
+        const b = await getBuffer(url);
+        if (!b) continue;
+        buf = decodeAdeck(b);
+      }
+      const entries = parseAdeck(buf);
+      const storm = buildStormFromAdeck(entries, { basin: c.basin, nn: c.nn, year: c.year, source, startedAt }, nowMs, STALE_HOURS);
+      if (!storm) { log('storm', `${c.id}: no usable position in ${url}, skipped`); return { missing: true }; }
+      storm.sourceName = source;
+      storm.sourceSize = total;
+      return { storm };
+    } catch (err) {
+      lastError = err;
+      log('ERR', `${c.id} (${source}): ${err.message}`);
+    }
+  }
+  return lastError ? { error: lastError } : { missing: true };
+}
+
+const storedChanged = (old, s) => !old || !old.forecastTrack || old.lastAdvisory !== s.lastAdvisory
+  || old.forecastCycle !== s.forecastCycle || old.status !== s.status || old.sourceSize !== s.sourceSize;
+
 async function refreshStorms() {
-  const { events, complete } = await fetchEvents();
-  log('gdacs', `${events.length} event(s) in the last ${WINDOW_DAYS} days${complete ? '' : ' (INCOMPLETE fetch)'}`);
-  if (!events.length) {
-    throw Object.assign(new Error('GDACS returned no events; keeping existing data'), { transient: !complete });
+  const now = new Date();
+  const nowMs = now.getTime();
+  const { candidates, failures } = await discover(now);
+  if (!candidates.length && failures) {
+    throw Object.assign(new Error('no a-deck source reachable; keeping existing data'), { transient: true });
   }
 
   const existing = new Map((await db.collection('storms').get()).docs.map((d) => [d.id, d.data()]));
-  const storms = [];
-  for (const ev of events) {
-    const old = existing.get(String(ev.id));
-    const evEnd = parseGdacsTime(ev.to);
-    // Ended storms with no newer advisory don't need another timeline request, unless GDACS
-    // still flags them current and they are recent: a storm wrongly stored as ended must be
-    // re-evaluated, otherwise it stays stuck as ended even after the status rule is fixed.
-    const settled = old && old.status === 'ended' && Number.isFinite(evEnd) && evEnd <= old.lastAdvisory
-      && (!ev.current || (Date.now() - old.lastAdvisory) / 3.6e6 > STATUS_GRACE_HOURS);
-    if (settled) {
-      storms.push(old);
+  const results = await pool(candidates, CONCURRENCY, (c) => loadCandidate(c, nowMs, existing.get(c.id)));
+
+  const storms = new Map();
+  let errors = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const r = results[i];
+    const old = existing.get(c.id);
+    if (r.error) {
+      errors++;
+      if (old?.basin) storms.set(c.id, old); // keep the last good copy
       continue;
     }
-    try {
-      const nowMs = Date.now();
-      const storm = buildStorm(ev, normalizeTimeline(await fetchTimelineItems(ev.id)), nowMs);
-      if (!storm) { log('storm', `${ev.name}: no observed points, skipped`); continue; }
-      storms.push(storm);
-      if (!DRY) await db.collection('storms').doc(String(ev.id)).set(storm);
-      const ageH = ((nowMs - storm.lastAdvisory) / 3.6e6).toFixed(1);
-      log('storm', `${storm.name} ${storm.status} ${storm.current.kt}kt (${storm.forecast.length} forecast pts) lastAdvisory=${new Date(storm.lastAdvisory).toISOString()} age=${ageH}h iscurrent=${ev.current}`);
-    } catch (err) {
-      log('ERR', `${ev.name}: ${err.message}`);
-      if (old) storms.push(old); // keep the last good copy
-    }
+    if (!r.storm) continue; // missing or unchanged: handled by the aging pass below
+    const s = r.storm;
+    storms.set(c.id, s);
+    if (!DRY && storedChanged(old, s)) await db.collection('storms').doc(c.id).set(s);
+    const ageH = ((nowMs - s.lastAdvisory) / H).toFixed(1);
+    log('storm', `${s.name} [${s.id}] ${s.status} ${s.current.type ?? '-'} ${s.current.kt ?? '?'}kt `
+      + `(${s.forecast.length} fc pts from ${s.forecastSource ?? 'none'}) age=${ageH}h`);
   }
+
+  // Stored storms that weren't refreshed this run: age them by time only, so a failed
+  // fetch can never end or delete a storm that is still active.
+  for (const [id, old] of existing) {
+    if (storms.has(id)) continue;
+    const ageH = (nowMs - old.lastAdvisory) / H;
+    if (!old.basin || !Number.isFinite(ageH) || ageH > RETENTION_DAYS * 24) {
+      // legacy GDACS docs (no `basin` field) are purged here too
+      if (!DRY) await db.collection('storms').doc(id).delete();
+      log('storm', `${id}: removed (${old.basin ? 'past retention' : 'legacy GDACS doc'})`);
+      continue;
+    }
+    if (old.status === 'active' && deriveStatus(old.lastAdvisory, nowMs, STALE_HOURS) === 'ended') {
+      const ended = { ...old, status: 'ended', forecast: [], forecastTrack: [], forecastPeakKt: null, updatedAt: nowMs };
+      if (!DRY) await db.collection('storms').doc(id).set(ended);
+      storms.set(id, ended);
+      log('storm', `${old.name} [${id}] marked ended (no fix for ${ageH.toFixed(1)}h)`);
+      continue;
+    }
+    storms.set(id, old);
+  }
+
   if (!DRY) {
-    // Only delete stored storms when every level was fetched, otherwise a failed
-    // query would wipe storms that are still active.
-    if (complete) {
-      const ids = new Set(events.map((e) => String(e.id)));
-      for (const id of existing.keys()) if (!ids.has(id)) await db.collection('storms').doc(id).delete();
-    }
-    await db.collection('meta').doc('monitor').set({ lastRun: Date.now(), events: events.length, complete });
+    await db.collection('meta').doc('monitor').set({
+      lastRun: nowMs, candidates: candidates.length, storms: storms.size, errors, sourceFailures: failures,
+    });
   }
-  return { storms, complete };
+  return [...storms.values()];
 }
 
 // ---- alerts -----------------------------------------------------------------------
-async function notifyUsers(storms, complete) {
+async function notifyUsers(storms) {
   const active = storms.filter((s) => s.status === 'active');
-  log('notify', `${active.length} active storm(s): ${active.map((s) => s.name).join(', ') || '-'}`);
+  log('notify', `${active.length} active system(s): ${active.map((s) => s.name).join(', ') || '-'}`);
   if (!active.length) return;
   const stormIds = new Set(storms.map((s) => String(s.id)));
-  const users = await db.collection('users').get();
+  const users = await db.collection(USERS_COLLECTION).get();
   log('notify', `${users.size} user(s) loaded`);
 
   for (const doc of users.docs) {
@@ -187,11 +367,9 @@ async function notifyUsers(storms, complete) {
       }
     }
     if (dead || DRY) continue;
-    // Prune only after a complete fetch: with a partial list, entries of storms we just
-    // failed to fetch would be dropped and the user re-notified on the next good run.
-    if (complete) {
-      for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
-    }
+    // `storms` always contains every stored storm (refreshed or kept), so a partial fetch
+    // can't drop entries of storms that are still around; only deleted storms are pruned.
+    for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
     await nref.set({ entries, updatedAt: Date.now() });
   }
 }
@@ -206,14 +384,14 @@ try {
     });
     log('test', 'sent');
   } else {
-    const { storms, complete } = await refreshStorms();
-    await notifyUsers(storms, complete);
+    const storms = await refreshStorms();
+    await notifyUsers(storms);
     log('done', DRY ? 'dry run, nothing written or sent' : 'ok');
   }
 } catch (err) {
-  // GDACS being slow/down is not a bug in this repo: the next run (15 min) will retry,
+  // A source being slow/down is not a bug in this repo: the next run (15 min) will retry,
   // so exit 0 and avoid a failure email every time.
   const transient = isTransient(err);
-  console.error(transient ? '[WARN] GDACS unreachable, will retry next run:' : '[FATAL]', err.message);
+  console.error(transient ? '[WARN] a-deck source unreachable, will retry next run:' : '[FATAL]', err.message);
   process.exit(transient ? 0 : 1);
 }
