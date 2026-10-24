@@ -14,7 +14,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import { decideNotifications, formatMessage } from './lib/logic.js';
 import {
-  BASINS, parseListing, parseAdeck, decodeAdeck, buildStormFromAdeck, deriveStatus,
+  BASINS, parseListing, parseAdeck, decodeAdeck, buildStormFromAdeck, deriveStatus, techSummary,
 } from './lib/atcf.js';
 
 const H = 3.6e6;
@@ -248,7 +248,7 @@ async function loadCandidate(c, nowMs, old) {
       if (!storm) { log('storm', `${c.id}: no usable position in ${url}, skipped`); return { missing: true }; }
       storm.sourceName = source;
       storm.sourceSize = total;
-      return { storm };
+      return { storm, techs: techSummary(entries) };
     } catch (err) {
       lastError = err;
       log('ERR', `${c.id} (${source}): ${err.message}`);
@@ -289,6 +289,7 @@ async function refreshStorms() {
     const ageH = ((nowMs - s.lastAdvisory) / H).toFixed(1);
     log('storm', `${s.name} [${s.id}] ${s.status} ${s.current.type ?? '-'} ${s.current.kt ?? '?'}kt `
       + `(${s.forecast.length} fc pts from ${s.forecastSource ?? 'none'}) age=${ageH}h`);
+    if (s.status === 'active') log('diag', `${s.id}: aids in file (newest part): ${r.techs}`);
   }
 
   // Stored storms that weren't refreshed this run: age them by time only, so a failed
