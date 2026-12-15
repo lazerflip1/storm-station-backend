@@ -5,11 +5,11 @@
 //       node storm-monitor.js --test   (send one test push to TEST_DEVICE_TOKEN)
 //
 // Env: FIREBASE_KEY, XWEATHER_CLIENT_ID, XWEATHER_CLIENT_SECRET, (TEST_DEVICE_TOKEN, STALE_HOURS optional)
-import { createHash } from 'node:crypto';
 import axios from 'axios';
-import { initializeApp, cert } from 'firebase-admin/app';
+import { cert, initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
+import { createHash } from 'node:crypto';
 import { decideNotifications, formatMessage } from './lib/logic.js';
 import { buildStormFromXweather, deriveStatus } from './lib/xweather.js';
 
@@ -160,45 +160,54 @@ async function notifyUsers(storms) {
     const token = doc.id;
     // Logs are public: never print any part of the FCM token, only a short hash to tell users apart.
     const tag = `user ${createHash('sha256').update(token).digest('hex').slice(0, 8)}`;
-    const u = doc.data();
-    const rules = Array.isArray(u.rules) ? u.rules : [];
-    if (u.globalEnabled === false) { log(tag, 'alerts disabled, skipped'); continue; }
-    if (!rules.length) { log(tag, 'no rules, skipped'); continue; }
+    try {
+      const u = doc.data();
+      // Clients write `users` docs, so never trust their shape: keep only well-formed rules, max 20.
+      const rules = (Array.isArray(u.rules) ? u.rules : [])
+        .filter((r) => r && typeof r === 'object'
+          && [r.latitude, r.longitude, r.radiusKm, r.minWindKt].every((v) => typeof v === 'number' && Number.isFinite(v)))
+        .slice(0, 20);
+      if (u.globalEnabled === false) { log(tag, 'alerts disabled, skipped'); continue; }
+      if (!rules.length) { log(tag, 'no rules, skipped'); continue; }
 
-    const nref = db.collection('notified_storms').doc(token);
-    const entries = { ...((await nref.get()).data()?.entries ?? {}) };
-    const decisions = decideNotifications(active, rules, entries);
-    if (!decisions.length) log(tag, 'nothing new to notify');
+      const nref = db.collection('notified_storms').doc(token);
+      const entries = { ...((await nref.get()).data()?.entries ?? {}) };
+      const decisions = decideNotifications(active, rules, entries);
+      if (!decisions.length) log(tag, 'nothing new to notify');
 
-    let dead = false;
-    for (const d of decisions) {
-      const msg = formatMessage(d);
-      if (DRY) { log(tag, `DRY would send "${msg.title}" — ${msg.body}`); continue; }
-      try {
-        await getMessaging().send({
-          token,
-          notification: { title: msg.title, body: msg.body }, // title/body block needed or Android shows it empty
-          data: msg.data,
-          android: { priority: 'high' },
-        });
-        for (const [k, v] of d.updates) entries[k] = v; // remember only after a successful send
-        log(tag, `NOTIFIED ${d.kind}: ${msg.title}`);
-      } catch (err) {
-        if (err.code === 'messaging/registration-token-not-registered') {
-          log(tag, 'token no longer valid, deleting user');
-          await doc.ref.delete();
-          await nref.delete();
-          dead = true;
-          break;
+      let dead = false;
+      for (const d of decisions) {
+        const msg = formatMessage(d);
+        if (DRY) { log(tag, `DRY would send "${msg.title}" — ${msg.body}`); continue; }
+        try {
+          await getMessaging().send({
+            token,
+            notification: { title: msg.title, body: msg.body }, // title/body block needed or Android shows it empty
+            data: msg.data,
+            android: { priority: 'high' },
+          });
+          for (const [k, v] of d.updates) entries[k] = v; // remember only after a successful send
+          log(tag, `NOTIFIED ${d.kind}: ${msg.title}`);
+        } catch (err) {
+          if (err.code === 'messaging/registration-token-not-registered') {
+            log(tag, 'token no longer valid, deleting user');
+            await doc.ref.delete();
+            await nref.delete();
+            dead = true;
+            break;
+          }
+          log(tag, `send failed: ${err.code ?? err.message}`);
         }
-        log(tag, `send failed: ${err.code ?? err.message}`);
       }
+      if (dead || DRY) continue;
+      // `storms` always contains every stored storm (refreshed or kept), so a partial fetch
+      // can't drop entries of storms that are still around; only deleted storms are pruned.
+      for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
+      await nref.set({ entries, updatedAt: Date.now() });
+    } catch (err) {
+      // one malformed user doc must not stop alerts for everyone else
+      log(tag, `failed, skipped: ${err.message}`);
     }
-    if (dead || DRY) continue;
-    // `storms` always contains every stored storm (refreshed or kept), so a partial fetch
-    // can't drop entries of storms that are still around; only deleted storms are pruned.
-    for (const k of Object.keys(entries)) if (!stormIds.has(k.split(':')[0])) delete entries[k];
-    await nref.set({ entries, updatedAt: Date.now() });
   }
 }
 
