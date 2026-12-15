@@ -1,5 +1,8 @@
 node_modules/
-*.json.key
-storm-station-firebase-adminsdk-fbsvc-481c1002b2.json
-*-firebase-adminsdk-*.json
 .env
+.env.*
+*.pem
+serviceAccount*.json
+*-firebase-adminsdk-*.json
+firebase-key*.json
+.DS_Store

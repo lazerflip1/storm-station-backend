@@ -5,6 +5,7 @@
 //       node storm-monitor.js --test   (send one test push to TEST_DEVICE_TOKEN)
 //
 // Env: FIREBASE_KEY, XWEATHER_CLIENT_ID, XWEATHER_CLIENT_SECRET, (TEST_DEVICE_TOKEN, STALE_HOURS optional)
+import { createHash } from 'node:crypto';
 import axios from 'axios';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -157,7 +158,8 @@ async function notifyUsers(storms) {
 
   for (const doc of users.docs) {
     const token = doc.id;
-    const tag = `user ${token.slice(0, 8)}`;
+    // Logs are public: never print any part of the FCM token, only a short hash to tell users apart.
+    const tag = `user ${createHash('sha256').update(token).digest('hex').slice(0, 8)}`;
     const u = doc.data();
     const rules = Array.isArray(u.rules) ? u.rules : [];
     if (u.globalEnabled === false) { log(tag, 'alerts disabled, skipped'); continue; }

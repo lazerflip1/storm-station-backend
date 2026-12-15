@@ -9,6 +9,10 @@ on:
         description: "run | dry | test"
         default: "run"
 
+# The job only needs to read the repo; the default token can be much more powerful.
+permissions:
+  contents: read
+
 concurrency:
   group: storm-monitor
   cancel-in-progress: false
@@ -22,7 +26,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: npm install --no-audit --no-fund
+          cache: npm
+      # Requires package-lock.json to be committed (run `npm install` once locally and commit it).
+      - run: npm ci --no-audit --no-fund
       - name: Run
         env:
           FIREBASE_KEY: ${{ secrets.FIREBASE_KEY }}
